@@ -8,6 +8,7 @@ import { Disposable, MutableDisposable } from '../../../../../base/common/lifecy
 import { localize } from '../../../../../nls.js';
 import { IAccessibilityService } from '../../../../../platform/accessibility/common/accessibility.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
+import { ILogService } from '../../../../../platform/log/common/log.js';
 import { EditorOption } from '../../../../common/config/editorOptions.js';
 import { FontInfo } from '../../../../common/config/fontInfo.js';
 import { Selection } from '../../../../common/core/selection.js';
@@ -22,6 +23,9 @@ import { RichScreenReaderContent } from './screenReaderContentRich.js';
 import { SimpleScreenReaderContent } from './screenReaderContentSimple.js';
 import { IScreenReaderContent } from './screenReaderUtils.js';
 
+// Enable to log timing of accessibility updates relative to rendering
+const TRACE_A11Y_RENDER_TIMING = false;
+
 export class ScreenReaderSupport extends Disposable {
 
 	// Configuration values
@@ -35,13 +39,15 @@ export class ScreenReaderSupport extends Disposable {
 	private _primarySelection: Selection = new Selection(1, 1, 1, 1);
 	private _primaryCursorVisibleRange: HorizontalPosition | null = null;
 	private readonly _state: MutableDisposable<IScreenReaderContent>;
+	private _renderTimestamp: number = 0;
 
 	constructor(
 		private readonly _domNode: FastDomNode<HTMLElement>,
 		private readonly _context: ViewContext,
 		private readonly _viewController: ViewController,
 		@IKeybindingService private readonly _keybindingService: IKeybindingService,
-		@IAccessibilityService private readonly _accessibilityService: IAccessibilityService
+		@IAccessibilityService private readonly _accessibilityService: IAccessibilityService,
+		@ILogService private readonly _logService: ILogService
 	) {
 		super();
 		this._state = this._register(new MutableDisposable<IScreenReaderContent>());
@@ -122,11 +128,23 @@ export class ScreenReaderSupport extends Disposable {
 	}
 
 	public prepareRender(ctx: RenderingContext): void {
-		this.writeScreenReaderContent();
+		// Note: We intentionally do NOT call writeScreenReaderContent() here anymore.
+		// It has been moved to onDidRender() to ensure accessibility updates happen
+		// AFTER all decorations/ghost text have been rendered to the DOM.
+		// This fixes VoiceOver caret desync issues with inline decorations.
+		if (TRACE_A11Y_RENDER_TIMING) {
+			this._renderTimestamp = performance.now();
+			this._logService.trace('[A11Y_TIMING] prepareRender start', this._renderTimestamp);
+		}
 		this._primaryCursorVisibleRange = ctx.visibleRangeForPosition(this._primarySelection.getPosition());
 	}
 
 	public render(ctx: RestrictedRenderingContext): void {
+		if (TRACE_A11Y_RENDER_TIMING) {
+			const renderStartTimestamp = performance.now();
+			this._logService.trace('[A11Y_TIMING] render start', renderStartTimestamp, 'delta from prepareRender:', renderStartTimestamp - this._renderTimestamp);
+		}
+
 		if (!this._primaryCursorVisibleRange) {
 			// The primary cursor is outside the viewport => place textarea to the top left
 			this._renderAtTopLeft();
@@ -156,6 +174,11 @@ export class ScreenReaderSupport extends Disposable {
 		const lineHeight = this._context.viewLayout.getLineHeightForLineNumber(positionLineNumber);
 		this._doRender(top, this._contentLeft, this._divWidth, lineHeight);
 		this._state.value?.updateScrollTop(this._primarySelection);
+
+		if (TRACE_A11Y_RENDER_TIMING) {
+			const renderEndTimestamp = performance.now();
+			this._logService.trace('[A11Y_TIMING] render end', renderEndTimestamp);
+		}
 	}
 
 	private _renderAtTopLeft(): void {
@@ -171,6 +194,25 @@ export class ScreenReaderSupport extends Disposable {
 		this._domNode.setWidth(width);
 		this._domNode.setHeight(height);
 		this._domNode.setLineHeight(height);
+	}
+
+	public onDidRender(): void {
+		// CRITICAL FIX: Update accessibility content AFTER rendering completes.
+		// This ensures VoiceOver sees the correct content when inline decorations
+		// (diagnostics, ghost text, suggestions) have fully rendered to the DOM.
+		// Previously this was called in prepareRender(), causing caret position
+		// and speech content to be out of sync.
+		if (TRACE_A11Y_RENDER_TIMING) {
+			const a11yUpdateTimestamp = performance.now();
+			this._logService.trace('[A11Y_TIMING] onDidRender - updating accessibility content', a11yUpdateTimestamp, 'total delta from prepareRender:', a11yUpdateTimestamp - this._renderTimestamp);
+		}
+
+		this.writeScreenReaderContent();
+
+		if (TRACE_A11Y_RENDER_TIMING) {
+			const a11yCompleteTimestamp = performance.now();
+			this._logService.trace('[A11Y_TIMING] accessibility content update complete', a11yCompleteTimestamp);
+		}
 	}
 
 	public setAriaOptions(options: IEditorAriaOptions): void {

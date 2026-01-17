@@ -253,6 +253,9 @@ export class NativeEditContext extends AbstractEditContext {
 
 	public override onDidRender(): void {
 		this._updateSelectionAndControlBoundsAfterRender();
+		// CRITICAL: Call screenReaderSupport.onDidRender() AFTER all rendering is complete
+		// to ensure VoiceOver sees the correct content when decorations are present
+		this._screenReaderSupport.onDidRender();
 	}
 
 	public render(ctx: RestrictedRenderingContext): void {
